@@ -32,6 +32,18 @@ arrival merged over the last known values, `stale_after` dropping old ones), `in
 known values) or `trigger` (when a named field changes). The `Assembler` behind it is pure and clock-driven, and each
 delivery's headers carry what was fresh, merged or missing (`icm-assembly`) and the definition's origin (`icm-origin`).
 
+The fields a chain reads include the registers its expressions refer to, such as the scale factor in
+`scale_reg_pow_10('/Hz_SF')`. These are context fields: they are merged and seeded like the rest, but `complete` does
+not wait for them.
+
+With a policy, the assembler is first seeded from the platform driver's `last`, for every device the resource is
+published from (`subscribe(..., driver='platform.driver')`; `driver=None` turns this off). That recovers values
+published before the subscription existed. A field whose Data Source is `poll_once`, `static` or `never_poll` is not
+read again by the driver, so its seeded value never goes stale and counts as present for `complete`. A required field
+still missing afterwards is asked for again when an arrival or the clock finds it missing. The retry backs off from 1 s
+to 60 s, and fields no device of the resource has are not asked for again. Reporting the Data Source needs a platform
+driver whose `last` takes `data_source`; with an older driver the values are seeded, but none counts as persistent.
+
 ## Extras
 
 - `openfmb`: the protobuf runtime, for encoding and decoding OpenFMB profiles.
