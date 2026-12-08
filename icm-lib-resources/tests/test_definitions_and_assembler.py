@@ -106,6 +106,55 @@ def test_trigger_emits_only_when_a_named_field_changes():
     assert a.offer({'Ena': 0}).values == {'W': 5, 'Ena': 0}
 
 
+def test_seed_fills_a_merge_and_never_replaces_a_later_arrival():
+    clock = Clock(); a = Assembler(DeliveryPolicy(kind='merge'), required={'Hz', 'Hz_SF'}, clock=clock)
+    assert a.missing() == {'Hz', 'Hz_SF'}
+    assert a.seed({'Hz_SF': -2}, when=990.0) == {'Hz_SF'}
+    assert a.missing() == {'Hz'}
+    e = a.offer({'Hz': 6000})
+    assert e.values == {'Hz': 6000, 'Hz_SF': -2} and e.merged == {'Hz_SF'} and e.missing == frozenset()
+    assert a.seed({'Hz': 1}, when=995.0) == set()          # the arrival at 1000 is newer: the seed is ignored
+    assert a.offer({'Hz_SF': -1}).values['Hz_SF'] == -1     # an arrival replaces a seed
+    e = a.offer({'Hz': 6000})
+    assert e.reason == 'arrival' and e.fresh == {'Hz'}       # seeding did not count as an arrival or emit
+
+
+def test_persistent_seeds_do_not_go_stale():
+    clock = Clock(); a = Assembler(DeliveryPolicy(kind='merge', stale_after=10), required={'W', 'W_SF', 'WMax'}, clock=clock)
+    a.seed({'W_SF': -1, 'WMax': 5000}, when=100.0, persistent=['W_SF'])   # both read long ago
+    e = a.offer({'W': 2500})
+    assert e.values == {'W': 2500, 'W_SF': -1} and e.missing == {'WMax'}   # only the persistent one is still valid
+    assert a.missing() == {'WMax'}
+    clock.t = 5000.0
+    assert a.missing() == {'W', 'WMax'}                      # W, read normally, goes stale; W_SF never does
+
+
+def test_complete_counts_persistent_fields_and_does_not_wait_for_context():
+    clock = Clock()
+    a = Assembler(DeliveryPolicy(kind='complete'), required={'W', 'V', 'WMax', 'W_SF'}, context={'W_SF'}, clock=clock)
+    a.seed({'WMax': 5000}, persistent=['WMax'])             # read once at start-up: will not arrive again
+    assert a.offer({'W': 1}) is None
+    e = a.offer({'V': 2})
+    assert e.reason == 'complete' and e.values == {'W': 1, 'V': 2, 'WMax': 5000} and e.missing == {'W_SF'}
+    a.seed({'W_SF': -1})                                    # context, when known, is merged
+    a.offer({'W': 3})
+    assert a.offer({'V': 4}).values == {'W': 3, 'V': 4, 'WMax': 5000, 'W_SF': -1}
+
+
+def test_complete_without_persistence_still_waits_for_every_field():
+    a = Assembler(DeliveryPolicy(kind='complete'), required={'W', 'WMax'}, clock=Clock())
+    a.seed({'WMax': 5000})                                  # known but not persistent: it has to arrive
+    assert a.offer({'W': 1}) is None
+    assert a.offer({'WMax': 5000}).reason == 'complete'
+
+
+def test_interval_emits_persistent_seeds_whatever_their_age():
+    clock = Clock(); a = Assembler(DeliveryPolicy(kind='interval', interval=10, stale_after=5), required={'W', 'W_SF'}, clock=clock)
+    a.seed({'W_SF': -2}, when=0.0, persistent=['W_SF'])
+    a.offer({'W': 7}); clock.t = 1010.0
+    assert a.due().values == {'W_SF': -2}                   # W is stale by now; the persistent seed is not
+
+
 # ---- ResourceData with a definition ---------------------------------------------------------------------------------
 class FakeVIP:
     """Enough of vip.pubsub to capture a subscription's handler and vip.rpc for resolve."""

@@ -458,6 +458,9 @@ class FieldMap:
 
 class TransformParser:
     def __init__(self, context: dict | None = None):
+        # The registers the compiled expressions read besides their own field (scale_reg('W_SF') and the like): a
+        # consumer that assembles messages needs them present as much as the fields themselves.
+        self.register_references: set[str] = set()
         self.function_call = self.setup_function_call()
         # Per-resource values for param(); bound while each expression is parsed (see _parse_expression).
         self.context = dict(context or {})
@@ -518,6 +521,7 @@ class TransformParser:
             conv = entry.factory(*args)
             if conv is not None and not isinstance(conv, (functions._Literal, functions._RegName)):
                 conv.transform_call = (entry.name, tuple(args))    # for field_map() fidelity accounting
+                self.register_references |= set(getattr(conv, 'references', ()) or ())
             return conv
         return handle_function_call
 

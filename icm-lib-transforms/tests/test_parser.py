@@ -401,3 +401,13 @@ def test_curve_of_picks_the_stored_curve_a_function_names_or_the_buffer_it_shows
     assert transform.execute(buffer) == {'Crv': [{'ActPt': 1, 'Pt': [{'V': 0.92, 'Var': 0.44}]}]}
     assert transform.execute({'AO': {'217': 1, '244': 3, '246': 1, '249': 0.92, '250': 0.44}}) == {}, 'the buffer shows another curve'
     assert transform.execute({'AO': {'217': 0, '244': 1, '246': 1, '249': 0.92}}) == {}, 'index 0: no curve'
+
+
+def test_register_references_collect_the_registers_expressions_read():
+    parser = TransformParser()
+    parser.build_transform_from_schema([{'#': 'transform(device_values())',
+                                         'Hz': "transform[Hz](scale_reg_pow_10('/Hz_SF'))",
+                                         'A': "transform[A](scale_reg('A_SF'))",
+                                         'W': 'transform[W](scale(0.001))'}])
+    assert parser.register_references == {'Hz_SF', 'A_SF'}
+    assert TransformParser().register_references == set()
