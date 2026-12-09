@@ -58,17 +58,27 @@ holding one is too easy to misread.
 | Arithmetic | `scale`, `scale_int`, `scale_decimal_int_signed`, `multiple`, `add`, `subtract`, `divide`, `negate`, `absolute`, `power`, `root`, `log`, `modulo`, `no_op`, `mod10k`, `mod10k64`, `mod10k48` |
 | Rounding | `round`, `floor`, `ceil`, `clamp` |
 | With another register | `scale_reg`, `scale_reg_pow_10`, `sunssf`, `add_reg`, `subtract_reg`, `multiply_reg`, `divide_reg` |
-| Over several registers | `sum_of`, `mean_of`, `min_of`, `max_of`, `all_equal_of`, `all_of`, `any_of`; arguments `literal(...)`, `reg_name(...)` |
+| Over several registers | `value_of`, `sum_of`, `mean_of`, `min_of`, `max_of`, `all_equal_of`, `all_of`, `any_of`; arguments `literal(...)`, `reg_name(...)` |
 | Comparison | `equals` (`eq`), `not_equals` (`ne`), `less_than` (`lt`), `less_or_equal` (`le`), `greater_than` (`gt`), `greater_or_equal` (`ge`), `in_range`, `select`, `map` |
 | Bits and booleans | `bit`, `bits`, `mask`, `shift`, `invert`, `bool`, `not` |
-| Type and value | `cast_value`, `const`, `param`, `uuid4`, `timestamp`, `approx` |
+| Type and value | `cast_value`, `const`, `param`, `uuid4`, `timestamp`, `approx`, `invalid` (device sentinels such as `-32768` or `0xFFFF` yield no value), `finite` (NaN and infinities yield no value) |
+| References | `target` (a value of the device the chain writes to, read when the chain runs), `percent_of`, `from_percent_of`, `first_nonzero_of` |
 | Time | `whole_seconds`, `nanoseconds`, `from_clearing_time` |
-| Lists and structure | `take`, `mean`, `count`, `when`, `when_equal`, `device_values`, `pairs`, `unpairs`, `series`, `unseries`, `as_list`, `immediate`, `scale_fields`, `prefix_keys` |
+| Lists and structure | `take`, `mean`, `count`, `when`, `when_equal`, `device_values`, `pairs`, `unpairs`, `series`, `unseries`, `as_list`, `immediate`, `scale_fields`, `prefix_keys`, `pick` |
+| Curves | `curve_of` (the stored curve a function names), `curve_points`, `curve_x_percent_of` (IEEE 1815.2 X values in volts or percent, to percent) |
 
 Each function returns a convtools conversion and, where it has one, carries its `inverse`. `sunssf` is the SunSpec
 scale factor: a signed base-10 exponent whose value -32768 means "not implemented" and counts as absent. The `_of`
 functions define a value from other registers and ignore the point's own; numbers among their arguments are literals,
 words are register names.
+
+`target(format, path, fallback_param)` reads a value of the device the chain's output goes to, in a format of the
+caller's choosing (`target('sunspec', '702.VNom|702.VNomRtg', 'vnom')`); alternatives are separated by `|` and the
+first present, non-zero one is used. The caller sets `icm.transforms.functions.target_values` (format to state)
+around `execute`, and `TransformParser.target_references` lists what the compiled expressions read. Without a value
+the resource parameter `fallback_param` stands in; with neither the field is not produced. `percent_of` and
+`from_percent_of` take such a reference (a number, a quoted register path or a function) and, unlike `scale_reg`,
+never pass the unconverted value when the reference is absent or zero.
 
 ## Adding functions
 
