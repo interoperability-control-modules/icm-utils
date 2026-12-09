@@ -100,3 +100,13 @@ def test_plus_minus_and_a_parameter_as_an_operand():
     _, bare = build({'Hz': "transform[D](plus(first_nonzero_of('/N', param('nominal_frequency'))))"})
     assert bare.execute({'D': 0.036}) == {}                                          # no nominal: no value
     assert f.minus(60).execute(59.964) == pytest.approx(-0.036) and f.minus(60).inverse.execute(-0.036) == pytest.approx(59.964)
+
+
+def test_reference_paths_are_recorded_as_registers_the_chain_reads():
+    """A quoted register path given as a reference is a register the chain reads: an assembler has to know it, so a
+    merge carries it and a seed asks for it. Numbers are not registers; a function records its own references."""
+    assert f.percent_of('/702.VNom', '/702.VOffset').references == {'702.VNom', '702.VOffset'}
+    assert f.from_percent_of('/WMax').references == {'WMax'}
+    assert f.plus('/HzNom').references == {'HzNom'} and f.minus('/HzNom').references == {'HzNom'}
+    assert f.percent_of(100).references == frozenset()
+    assert f.minus(f.first_nonzero_of('/VNom', '/VNomRtg', 240)).references == frozenset()   # the inner call has them

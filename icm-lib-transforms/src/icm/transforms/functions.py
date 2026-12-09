@@ -737,6 +737,12 @@ def _denominator(arg):
     return arg
 
 
+def _referenced(*args) -> frozenset:
+    """The registers named by the quoted register paths among reference arguments (see ``_denominator``); a function
+    given as a reference records its own."""
+    return frozenset(_reference_name(arg) for arg in args if isinstance(arg, str))
+
+
 def _percent_of(value, reference, offset):
     if value is None or value is MISSING or reference is None or reference is MISSING:
         return MISSING
@@ -774,6 +780,7 @@ def plus(reference):
     ref = _denominator(reference)
     conv = c.call_func(_plus, c.this, ref, 1)
     conv.inverse = c.call_func(_plus, c.this, ref, -1)
+    conv.references = _referenced(reference)
     return conv
 
 
@@ -786,6 +793,7 @@ def minus(reference):
     ref = _denominator(reference)
     conv = c.call_func(_plus, c.this, ref, -1)
     conv.inverse = c.call_func(_plus, c.this, ref, 1)
+    conv.references = _referenced(reference)
     return conv
 
 
@@ -799,6 +807,7 @@ def percent_of(reference, offset=None):
     ref, off = _denominator(reference), (None if offset is None else _denominator(offset))
     conv = c.call_func(_percent_of, c.this, ref, c.naive(None) if off is None else off)
     conv.inverse = c.call_func(_from_percent_of, c.this, ref, c.naive(None) if off is None else off)
+    conv.references = _referenced(reference, offset)
     return conv
 
 
@@ -811,6 +820,7 @@ def from_percent_of(reference, offset=None):
     ref, off = _denominator(reference), (None if offset is None else _denominator(offset))
     conv = c.call_func(_from_percent_of, c.this, ref, c.naive(None) if off is None else off)
     conv.inverse = c.call_func(_percent_of, c.this, ref, c.naive(None) if off is None else off)
+    conv.references = _referenced(reference, offset)
     return conv
 
 
