@@ -41,8 +41,7 @@ published from (`subscribe(..., driver='platform.driver')`; `driver=None` turns 
 published before the subscription existed. A field whose Data Source is `poll_once`, `static` or `never_poll` is not
 read again by the driver, so its seeded value never goes stale and counts as present for `complete`. A required field
 still missing afterwards is asked for again when an arrival or the clock finds it missing. The retry backs off from 1 s
-to 60 s, and fields no device of the resource has are not asked for again. Reporting the Data Source needs a platform
-driver whose `last` takes `data_source`; with an older driver the values are seeded, but none counts as persistent.
+to 60 s, and fields no device of the resource has are not asked for again.
 
 The seeding itself is `DriverSeeder`, usable by any agent that runs its own `Assembler` (the resource bridge does). It
 asks the driver for given fields, or for every point of the devices, and with `grow_required` adds every point it seeds
