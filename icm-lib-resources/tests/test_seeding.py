@@ -252,3 +252,15 @@ def test_a_seeder_for_every_point_retries_after_a_failure(inline_and_clock):
     clock['now'] += 1.0
     seeder.request()
     assert len(agent.calls) == 2 and assembler.known(every=True)['Hz_SF'] == -2
+
+
+def test_a_seeder_runs_requests_with_the_spawn_it_is_given():
+    from icm.resources import Assembler
+    spawned = []
+    agent = FakeAgent(_driver())
+    assembler = Assembler(DeliveryPolicy(kind='merge'))
+    seeder = DriverSeeder(agent, 'platform.driver', lambda: ['devices/site/pv'], lambda: assembler, spawn=spawned.append)
+    seeder.request()
+    assert len(spawned) == 1 and agent.calls == []
+    spawned[0]()
+    assert len(agent.calls) == 1 and assembler.known(every=True)['Hz_SF'] == -2

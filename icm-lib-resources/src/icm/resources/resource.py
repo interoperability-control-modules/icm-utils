@@ -134,7 +134,7 @@ class DriverSeeder:
 
     ``devices`` gives the device topics to ask (see :func:`device_topic`) and ``assembler`` the assembler currently in
     use (None when there is none); both are called at each seed, so they may change. :meth:`request` asks off the
-    caller's greenlet for the given fields, or for every point of the devices with ``fields=None``. A request is
+    caller's greenlet (with ``spawn``, an agent's ``core.spawn``, when given) for the given fields, or for every point of the devices with ``fields=None``. A request is
     ignored while one is under way or while the back-off runs: after a seed that failed or left asked-for fields
     missing, the next is allowed after ``RETRY_MIN`` seconds, doubling to ``RETRY_MAX``. Fields none of the devices has
     are not asked for again until :meth:`reset`. Points whose Data Source is in ``NOT_READ_AGAIN`` are seeded as
@@ -146,10 +146,11 @@ class DriverSeeder:
     RETRY_MAX = 60.0
 
     def __init__(self, agent, driver: str, devices: Callable[[], Iterable[str]], assembler: Callable[[], Any], *,
-                 label: str = '', grow_required: bool = False):
+                 label: str = '', grow_required: bool = False, spawn: Callable[[Callable], Any] | None = None):
         self.agent, self.driver, self.devices, self.assembler = agent, driver, devices, assembler
         self.label = label or driver
         self.grow_required = grow_required
+        self.spawn = spawn                       # how a request runs off the caller (an agent's core.spawn); gevent by default
         self.absent: set[str] = set()            # asked-for fields no device has
         self._running = False
         self._retry = self.RETRY_MIN
@@ -172,7 +173,7 @@ class DriverSeeder:
         if wanted is not None and not wanted:
             return
         self._running = True
-        _spawn(lambda: self._run(wanted))
+        (self.spawn or _spawn)(lambda: self._run(wanted))
 
     def _run(self, wanted) -> None:
         try:
