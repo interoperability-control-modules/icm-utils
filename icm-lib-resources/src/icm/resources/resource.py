@@ -313,11 +313,12 @@ class ResourceData:
         self.transform = parser.build_transform_from_schema(chain)
         write_chain = self.resource_def.get('write_transform')
         self.write_transform = parser.build_transform_from_schema(write_chain) if write_chain is not None else None
-        # The fields the chain reads, as a device publishes them: the first segment of each source path, and of each
-        # register an expression reads besides its own field (a SunSpec scale factor, a nameplate rating). The latter
-        # are also the context fields: merged and seeded, but not waited for by a 'complete' policy.
+        # The fields the chain reads, as a device publishes them: the first segment of each source path, and the
+        # fields the registers its expressions read come from (a SunSpec scale factor, a nameplate rating, traced
+        # back from a later stage to the device field that feeds it). The latter are also the context fields:
+        # merged and seeded, but not waited for by a 'complete' policy.
         fields = {str(src[0]) for src in parser.field_map(chain).sources() if src and str(src[0]) != '#'} if chain else set()
-        references = {ref.split('.')[0] for ref in parser.register_references if ref} if chain else set()
+        references = parser.source_references(chain) if chain else set()
         self.context_fields: frozenset[str] = frozenset(references - fields)
         self.required_fields: frozenset[str] = frozenset(fields | references)
         # The wire codec of the target format (``codec`` from resolve): identity for JSON, else e.g. protobuf.

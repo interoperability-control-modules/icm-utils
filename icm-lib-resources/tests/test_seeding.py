@@ -264,3 +264,13 @@ def test_a_seeder_runs_requests_with_the_spawn_it_is_given():
     assert len(spawned) == 1 and agent.calls == []
     spawned[0]()
     assert len(agent.calls) == 1 and assembler.known(every=True)['Hz_SF'] == -2
+
+
+def test_a_later_stage_s_registers_are_traced_back_to_the_device_fields():
+    """A register read in a later stage (a SunSpec model's 702.VNom) is required as the device point it comes from,
+    not as the first segment of its path; one no stage produces (DECP.HzNom) is not asked of the driver at all."""
+    definition = {**COMPOSED, 'publication_topics': ['devices/site/pv/multi'], 'transform': [
+        {'#': 'transform(device_values())', '701': {'Hz': 'transform[Hz]()'}, '702': {'VNom': 'transform[VNom]()'}},
+        {'Pct': "transform[701, Hz](scale_reg('/702.VNom'))", 'Nom': "transform[701, Hz](scale_reg('/DECP.HzNom'))"}]}
+    rd = ResourceData.from_definition(FakeAgent(), 'site/der/eng', definition)
+    assert rd.required_fields == {'Hz', 'VNom'} and rd.context_fields == {'VNom'}

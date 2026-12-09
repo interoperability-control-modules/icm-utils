@@ -459,8 +459,12 @@ class FieldMap:
 class TransformParser:
     def __init__(self, context: dict | None = None):
         # The registers the compiled expressions read besides their own field (scale_reg('W_SF') and the like): a
-        # consumer that assembles messages needs them present as much as the fields themselves.
+        # consumer that assembles messages needs them present as much as the fields themselves. Each is also
+        # recorded with the stage it is read in, whether its path is absolute ('/...') and the expression's depth,
+        # so source_references() can trace a later stage's reference back to the fields of the chain's input.
         self.register_references: set[str] = set()
+        self._reference_records: set[tuple[int, bool, int, str]] = set()
+        self._stage = 0
         self.function_call = self.setup_function_call()
         # Per-resource values for param(); bound while each expression is parsed (see _parse_expression).
         self.context = dict(context or {})
@@ -521,7 +525,11 @@ class TransformParser:
             conv = entry.factory(*args)
             if conv is not None and not isinstance(conv, (functions._Literal, functions._RegName)):
                 conv.transform_call = (entry.name, tuple(args))    # for field_map() fidelity accounting
-                self.register_references |= set(getattr(conv, 'references', ()) or ())
+                references = set(getattr(conv, 'references', ()) or ())
+                self.register_references |= references
+                quoted = {arg for arg in args if isinstance(arg, str)}
+                for name in references:
+                    self._reference_records.add((self._stage, f'/{name}' in quoted, depth, name))
             return conv
         return handle_function_call
 
@@ -809,7 +817,7 @@ class TransformParser:
         target fields, at what fidelity, and which target fields are declared but unmapped (``null``)."""
         schemas = schemas if isinstance(schemas, list) else [schemas]
         result = None
-        for schema in schemas:
+        for self._stage, schema in enumerate(schemas):
             nulls: list[tuple] = []
             # The stage input rebind does not move source paths (device_values() keeps the point names), so
             # the field map ignores it.
@@ -822,12 +830,44 @@ class TransformParser:
             result = stage if result is None else result.compose(stage)
         return result if result is not None else FieldMap([], [])
 
+    def source_references(self, schemas) -> set[str]:
+        """The fields of the chain's input that its register references depend on (the first segment of each).
+
+        A reference in the first stage names a field of the input itself (``scale_reg_pow_10('/701_Hz_SF')``). A
+        reference in a later stage names a field of that stage's input, which the stages before it produce: it is
+        traced back through their field maps to the input fields it comes from (``'/702.VNom'`` in a SunSpec stage
+        comes from a device's ``702_VNom``). A later reference that no earlier field reaches is left out, as is a
+        relative reference nested inside a later stage's element, whose scope a field map cannot follow.
+        Parses ``schemas`` (see :meth:`field_map`) if they have not been parsed by this parser yet."""
+        schemas = schemas if isinstance(schemas, list) else [schemas]
+        self.field_map(schemas)                         # records the references of every stage
+        result: set[str] = set()
+        earlier: dict[int, FieldMap] = {}
+        for stage, absolute, depth, name in sorted(self._reference_records):
+            if stage >= len(schemas):
+                continue
+            path = tuple(segment for segment in name.split('.') if segment)
+            if not path:
+                continue
+            if stage == 0:
+                result.add(path[0])
+                continue
+            if not absolute and depth > 0:
+                continue
+            if stage not in earlier:
+                earlier[stage] = self.field_map(schemas[:stage])
+            for mapping in earlier[stage].mappings:
+                n = len(mapping.target)
+                if mapping.source and n <= len(path) and path_matches(mapping.target, path[:n]):
+                    result.add(str(mapping.source[0]))
+        return result
+
     def build_transform_from_schema(self, schemas):
         _log.debug(f'Building transform from schema: {schemas}')
         schemas = schemas if isinstance(schemas, list) else [schemas]
         # An empty chain (no transform needed, see TransformRegistry.lookup) compiles to the identity.
         pipeline = None
-        for s in schemas:
+        for self._stage, s in enumerate(schemas):
             s, stage_input = self._split_stage_input(s)
             parsed_schema = self._parse_pattern(s)
             _log.debug(f'Placing in pipeline: {parsed_schema}')

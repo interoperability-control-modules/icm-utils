@@ -411,3 +411,32 @@ def test_register_references_collect_the_registers_expressions_read():
                                          'W': 'transform[W](scale(0.001))'}])
     assert parser.register_references == {'Hz_SF', 'A_SF'}
     assert TransformParser().register_references == set()
+
+
+# A device stage (flat points to a nested SunSpec-like format) followed by a stage reading that format's registers.
+DEVICE_TO_MODEL = {'#': 'transform(device_values())',
+                   '701': {'Hz': "transform[701_Hz](scale_reg_pow_10('/701_Hz_SF'))"},
+                   '702': {'VNom': 'transform[702_VNom]()'}}
+MODEL_TO_HUB = {'VRef': "transform[701, Hz](scale_reg('/702.VNom'))",
+                'HzStr': "transform[701, Hz](scale_reg('/DECP.HzNom'))"}
+
+
+def test_source_references_trace_later_stages_back_to_the_input_fields():
+    parser = TransformParser()
+    chain = [DEVICE_TO_MODEL, MODEL_TO_HUB]
+    parser.build_transform_from_schema(chain)
+    assert parser.register_references == {'701_Hz_SF', '702.VNom', 'DECP.HzNom'}     # what the expressions name
+    # 701_Hz_SF is read in the first stage; 702.VNom comes from the device's 702_VNom; nothing produces DECP.HzNom.
+    assert parser.source_references(chain) == {'701_Hz_SF', '702_VNom'}
+
+
+def test_source_references_of_a_single_stage_are_its_own_registers():
+    parser = TransformParser()
+    assert parser.source_references([DEVICE_TO_MODEL]) == {'701_Hz_SF'}
+    assert TransformParser().source_references([MODEL_TO_HUB]) == {'702', 'DECP'}     # first stage: the input's fields
+
+
+def test_source_references_follow_a_whole_group_copy():
+    copy_group = {'702': 'transform[702]()', 'Other': 'transform[X]()'}
+    parser = TransformParser()
+    assert parser.source_references([copy_group, MODEL_TO_HUB]) == {'702'}            # 702.VNom inside the copied group
