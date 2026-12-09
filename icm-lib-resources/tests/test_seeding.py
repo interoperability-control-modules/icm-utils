@@ -10,7 +10,7 @@ import pytest
 
 from icm.resources import resource as resource_module
 from icm.resources import DeliveryPolicy, ResourceData
-from icm.resources.resource import NOT_READ_AGAIN, driver_last
+from icm.resources.resource import NOT_READ_AGAIN, DriverSeeder, driver_last
 
 NOW = datetime.now(timezone.utc).isoformat()
 
@@ -63,7 +63,7 @@ class FakeAgent:
 def inline_and_clock(monkeypatch):
     """Run seeds inline instead of on a greenlet, and give the back-off a clock the test moves."""
     clock = {'now': 1000.0}
-    monkeypatch.setattr(ResourceData, '_spawn', staticmethod(lambda fn: fn()))
+    monkeypatch.setattr(resource_module, '_spawn', lambda fn: fn())
     monkeypatch.setattr(resource_module, 'time', SimpleNamespace(monotonic=lambda: clock['now'], time=time.time))
     return clock
 
@@ -120,7 +120,7 @@ def test_a_seed_retries_with_back_off_until_the_driver_answers(inline_and_clock,
         agent.publish('devices/site/pv/multi', {'Hz': 6000})      # this ask succeeds; the next emit is complete
         agent.publish('devices/site/pv/multi', {'Hz': 6000})
     assert out[-1][1] == {'Hz': 60.0, 'W': 1200}
-    assert len(agent.calls) == 6 and rd._seed_retry == ResourceData.SEED_RETRY_MIN
+    assert len(agent.calls) == 6 and rd.seeder._retry == DriverSeeder.RETRY_MIN
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1 and 'not available' in warnings[0].getMessage()   # warned once, then quietly
 
@@ -130,9 +130,9 @@ def test_the_back_off_is_capped(inline_and_clock):
     agent = FakeAgent({'devices/site/pv': RuntimeError('down'), 'devices/site/meter': RuntimeError('down')})
     rd, out = _subscribe(agent)
     for _ in range(12):
-        clock['now'] += rd._seed_retry
+        clock['now'] += rd.seeder._retry
         agent.publish('devices/site/pv/multi', {'Hz': 6000})
-    assert rd._seed_retry == ResourceData.SEED_RETRY_MAX
+    assert rd.seeder._retry == DriverSeeder.RETRY_MAX
 
 
 def test_a_point_the_driver_has_not_read_yet_is_asked_for_again(inline_and_clock):
@@ -157,7 +157,7 @@ def test_fields_no_device_has_are_not_asked_for_again(inline_and_clock, caplog):
     agent = FakeAgent(driver)
     with caplog.at_level(logging.INFO, logger='icm.resources.resource'):
         rd, out = _subscribe(agent)
-    assert any("no device of the resource has ['Hz_SF']" in r.getMessage() for r in caplog.records)
+    assert any("site/der/eng: no device has ['Hz_SF']" in r.getMessage() for r in caplog.records)
     for _ in range(3):
         clock['now'] += 100.0
         agent.publish('devices/site/pv/multi', {'Hz': 6000})
@@ -199,7 +199,7 @@ def test_seeding_is_off_without_a_policy_or_a_driver():
 
 def test_a_seed_that_finishes_after_unsubscribe_is_dropped(monkeypatch):
     pending = []
-    monkeypatch.setattr(ResourceData, '_spawn', staticmethod(pending.append))
+    monkeypatch.setattr(resource_module, '_spawn', pending.append)
     agent = FakeAgent(_driver())
     rd, out = _subscribe(agent)
     rd.unsubscribe()
@@ -226,3 +226,29 @@ def test_driver_last_reports_values_times_sources_and_unread_points():
     assert reported['d/b'].read is False
     assert agent.calls == [('platform.driver', 'last', 'devices/d', {'data_source': True})]
     assert NOT_READ_AGAIN == {'poll_once', 'static', 'never', 'never_poll'}
+
+
+def test_a_seeder_for_every_point_grows_the_required_set():
+    """A device bridge's merge keeps every point it has seen: seeding all points of the device does the same."""
+    from icm.resources import Assembler
+    agent = FakeAgent(_driver())
+    assembler = Assembler(DeliveryPolicy(kind='merge'))
+    seeder = DriverSeeder(agent, 'platform.driver', lambda: ['devices/site/pv'], lambda: assembler, grow_required=True)
+    assert seeder.seed() == frozenset()
+    assert assembler.required == {'Hz', 'Hz_SF', 'Other'} and assembler._persistent == {'Hz_SF'}
+    assert assembler.offer({'Hz': 6000}).values == {'Hz': 6000, 'Hz_SF': -2, 'Other': 1}
+
+
+def test_a_seeder_for_every_point_retries_after_a_failure(inline_and_clock):
+    from icm.resources import Assembler
+    clock = inline_and_clock
+    agent = FakeAgent({'devices/site/pv': RuntimeError('down')})
+    assembler = Assembler(DeliveryPolicy(kind='merge'))
+    seeder = DriverSeeder(agent, 'platform.driver', lambda: ['devices/site/pv'], lambda: assembler, grow_required=True)
+    seeder.request()
+    seeder.request()                                             # inside the back-off: not asked
+    assert len(agent.calls) == 1
+    agent.devices = _driver()
+    clock['now'] += 1.0
+    seeder.request()
+    assert len(agent.calls) == 2 and assembler.known(every=True)['Hz_SF'] == -2

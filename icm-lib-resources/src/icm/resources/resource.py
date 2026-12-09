@@ -111,6 +111,126 @@ def driver_last(agent, driver: str, topics: str | list[str], *, timeout: float |
     return result
 
 
+def device_topic(publication_topic: str) -> str | None:
+    """The device topic behind a device's publication topic (its ``/all`` or ``/multi`` topic), as the driver's
+    ``last`` takes it; None for a topic that is not a device's publications."""
+    base, _, suffix = str(publication_topic).rstrip('/').rpartition('/')
+    return base if suffix in (ALL, MULTI) and base else None
+
+
+def _spawn(fn: Callable) -> None:
+    """Run ``fn`` off the caller's greenlet (a subscription callback must not wait on an RPC)."""
+    try:
+        import gevent
+        gevent.spawn(fn)
+    except ImportError:                                             # pragma: no cover - the agents always have gevent
+        import threading
+        threading.Thread(target=fn, daemon=True).start()
+
+
+class DriverSeeder:
+    """Seeds an :class:`~icm.resources.assembler.Assembler` from the platform driver's ``last``, so values published
+    before a subscription existed (a ``poll_once`` scale factor, a ``static`` rating) are not lost.
+
+    ``devices`` gives the device topics to ask (see :func:`device_topic`) and ``assembler`` the assembler currently in
+    use (None when there is none); both are called at each seed, so they may change. :meth:`request` asks off the
+    caller's greenlet for the given fields, or for every point of the devices with ``fields=None``. A request is
+    ignored while one is under way or while the back-off runs: after a seed that failed or left asked-for fields
+    missing, the next is allowed after ``RETRY_MIN`` seconds, doubling to ``RETRY_MAX``. Fields none of the devices has
+    are not asked for again until :meth:`reset`. Points whose Data Source is in ``NOT_READ_AGAIN`` are seeded as
+    persistent. With ``grow_required``, every point seeded joins the assembler's required set (a device bridge's
+    merge, which keeps every point it has seen).
+    """
+    TIMEOUT = 10.0
+    RETRY_MIN = 1.0
+    RETRY_MAX = 60.0
+
+    def __init__(self, agent, driver: str, devices: Callable[[], Iterable[str]], assembler: Callable[[], Any], *,
+                 label: str = '', grow_required: bool = False):
+        self.agent, self.driver, self.devices, self.assembler = agent, driver, devices, assembler
+        self.label = label or driver
+        self.grow_required = grow_required
+        self.absent: set[str] = set()            # asked-for fields no device has
+        self._running = False
+        self._retry = self.RETRY_MIN
+        self._not_before = 0.0                   # time.monotonic() before which no seed is asked for
+        self._failed = False                     # whether the last ask failed (warn once, then debug)
+
+    def reset(self) -> None:
+        """Forget the back-off and the fields known to be absent (after a reload, or a new subscription)."""
+        self.absent.clear()
+        self._retry, self._not_before, self._failed = self.RETRY_MIN, 0.0, False
+
+    def _wanted(self, fields: Iterable[str] | None) -> frozenset[str] | None:
+        return None if fields is None else frozenset(fields) - self.absent
+
+    def request(self, fields: Iterable[str] | None = None) -> None:
+        """Seed ``fields`` (every point of the devices when None) soon, unless asking now would be too early."""
+        if self._running or time.monotonic() < self._not_before or self.assembler() is None:
+            return
+        wanted = self._wanted(fields)
+        if wanted is not None and not wanted:
+            return
+        self._running = True
+        _spawn(lambda: self._run(wanted))
+
+    def _run(self, wanted) -> None:
+        try:
+            self.seed(wanted)
+        finally:
+            self._running = False
+
+    def seed(self, fields: Iterable[str] | None = None) -> frozenset[str]:
+        """Ask the driver now and seed the assembler with what it reports. Returns the asked-for fields still missing
+        (none known-absent among them; always empty for ``fields=None`` unless the ask failed)."""
+        assembler = self.assembler()
+        wanted = self._wanted(fields)
+        if assembler is None or (wanted is not None and not wanted):
+            return frozenset()
+        reported: dict[str, LastValue] = {}
+        failed = None
+        for device in self.devices():
+            try:
+                points = driver_last(self.agent, self.driver, device, timeout=self.TIMEOUT, data_source=True)
+            except Exception as e:
+                failed = e
+                continue
+            for topic, last in points.items():
+                point = topic.rsplit('/', 1)[-1]
+                if (wanted is None or point in wanted) and (point not in reported or not reported[point].read):
+                    reported[point] = last
+        if self.assembler() is not assembler:
+            return frozenset()                                     # unsubscribed or re-subscribed meanwhile
+        read = {p: last for p, last in reported.items() if last.read}
+        now_mono, now_epoch = assembler.clock(), time.time()
+        assembler.seed({p: last.value for p, last in read.items()},
+                       {p: now_mono - max(0.0, now_epoch - last.updated) if last.updated is not None else now_mono
+                        for p, last in read.items()},
+                       persistent=[p for p, last in read.items() if last.data_source in NOT_READ_AGAIN])
+        if self.grow_required and read:
+            assembler.required = assembler.required | frozenset(read)
+        if failed is None and wanted is not None:
+            newly_absent = wanted - set(reported)
+            if newly_absent:
+                _log.info(f'{self.label}: no device has {sorted(newly_absent)}; not asking for them again.')
+            self.absent |= newly_absent
+        if wanted is None:
+            still = frozenset() if failed is None else frozenset({'*'})
+        else:
+            still = (assembler.missing() & wanted) - self.absent
+        if failed is not None or still:
+            if failed is not None:
+                level = logging.DEBUG if self._failed else logging.WARNING
+                _log.log(level, f'{self.label}: last values from {self.driver} not available ({failed!r}); '
+                                f'asking again in {self._retry:g} s.')
+            self._failed = failed is not None
+            self._not_before = time.monotonic() + self._retry
+            self._retry = min(self._retry * 2, self.RETRY_MAX)
+        else:
+            self._failed, self._retry, self._not_before = False, self.RETRY_MIN, 0.0
+        return frozenset() if wanted is None else still
+
+
 class Resource(BaseModel):
     model_config = ConfigDict(validate_assignment=True, populate_by_name=True)
     data_format: str
@@ -157,19 +277,16 @@ class ResourceData:
     (``'resolved'`` or ``'local'``). :meth:`reload` re-resolves or re-reads and recompiles. :meth:`subscribe` takes an
     optional :class:`~icm.resources.definitions.DeliveryPolicy`; without one every arrival is delivered as it comes.
 
-    With a policy, the assembler is seeded from the platform driver's ``last`` for every device the resource reads,
-    so values published before the subscription (a ``poll_once`` scale factor, a ``static`` rating) are not lost. A
-    required field still missing afterwards (the driver was not up, or had not read the point yet) is asked for again
-    when arrivals or the clock find it missing, with a back-off from ``SEED_RETRY_MIN`` to ``SEED_RETRY_MAX`` seconds.
-    A field none of the devices has is not asked for again until the resource is reloaded or subscribed anew.
+    With a policy, the assembler is seeded from the platform driver's ``last`` for every device the resource reads
+    (see :class:`DriverSeeder`), so values published before the subscription are not lost. A required field still
+    missing afterwards (the driver was not up, or had not read the point yet) is asked for again when an arrival or the
+    clock finds it missing, with a back-off. A field none of the devices has is not asked for again until the resource
+    is reloaded or subscribed anew.
     """
     SERVICE = 'platform.presentation'
     ASSEMBLY_HEADER = 'icm-assembly'
     ORIGIN_HEADER = 'icm-origin'
     DRIVER = 'platform.driver'
-    SEED_TIMEOUT = 10.0
-    SEED_RETRY_MIN = 1.0
-    SEED_RETRY_MAX = 60.0
 
     def __init__(self, agent, local_topic, resource_def, *, origin: str = 'resolved', definition=None, lookup_args: tuple | None = None):
         self.agent = agent
@@ -182,12 +299,7 @@ class ResourceData:
         self._assembler = None
         self._subscriptions: list[tuple[str, Callable]] = []
         self._ticker = None
-        self._seed_driver: str | None = None
-        self._seed_absent: set[str] = set()     # required fields no device of the resource has
-        self._seed_running = False
-        self._seed_retry = self.SEED_RETRY_MIN
-        self._seed_not_before = 0.0             # time.monotonic() before which no seed is asked for
-        self._seed_failed = False               # whether the last ask failed (warn once, then debug)
+        self.seeder: DriverSeeder | None = None
         self._compile(resource_def)
 
     def _compile(self, resource_def: dict) -> None:
@@ -277,8 +389,8 @@ class ResourceData:
         elif self._assembler is not None:
             self._assembler.required = self.required_fields
             self._assembler.context = self.context_fields
-            self._seed_absent.clear()
-            self._seed_not_before = 0.0
+            if self.seeder is not None:
+                self.seeder.reset()
             self._request_seed()
         return True
 
@@ -306,9 +418,8 @@ class ResourceData:
         self._policy = DeliveryPolicy(**policy) if isinstance(policy, dict) else policy
         self._assembler = (Assembler(self._policy, self.required_fields, context=self.context_fields)
                            if self._policy and self._policy.kind != 'each' else None)
-        self._seed_driver = driver
-        self._seed_absent.clear()
-        self._seed_retry, self._seed_not_before, self._seed_failed = self.SEED_RETRY_MIN, 0.0, False
+        self.seeder = (DriverSeeder(self.agent, driver, self.device_topics, lambda: self._assembler, label=str(self.local_topic))
+                       if driver and self._assembler is not None else None)
 
         def deliver(peer, sender, bus, headers, payload, emit=None):
             if emit is not None:
@@ -367,83 +478,21 @@ class ResourceData:
         topic less its ``/all`` or ``/multi`` suffix. Topics that are not a device's publications are left out."""
         devices: list[str] = []
         for topic in self.publication_topics():
-            base, _, suffix = str(topic).rstrip('/').rpartition('/')
-            if suffix in (ALL, MULTI) and base and base not in devices:
-                devices.append(base)
+            device = device_topic(topic)
+            if device and device not in devices:
+                devices.append(device)
         return devices
 
-    def _wanted_seed(self) -> frozenset[str]:
-        assembler = self._assembler
-        if assembler is None or not self._seed_driver:
-            return frozenset()
-        return assembler.missing() - self._seed_absent
-
     def _request_seed(self) -> None:
-        """Ask the driver for the missing required fields, unless an ask is under way or the back-off says wait."""
-        if self._seed_running or time.monotonic() < self._seed_not_before or not self._wanted_seed():
-            return
-        self._seed_running = True
-        self._spawn(self._run_seed)
-
-    @staticmethod
-    def _spawn(fn: Callable) -> None:
-        """Run ``fn`` off the caller's greenlet (a subscription callback must not wait on an RPC)."""
-        try:
-            import gevent
-            gevent.spawn(fn)
-        except ImportError:                                         # pragma: no cover - the agents always have gevent
-            import threading
-            threading.Thread(target=fn, daemon=True).start()
-
-    def _run_seed(self) -> None:
-        try:
-            self.seed()
-        finally:
-            self._seed_running = False
+        """Ask the driver for the required fields still missing (see :class:`DriverSeeder` for when it does)."""
+        if self.seeder is not None and self._assembler is not None:
+            self.seeder.request(self._assembler.missing())
 
     def seed(self) -> frozenset[str]:
-        """Ask the driver now for the required fields still missing, from every device of the resource, and seed the
-        assembler with what it reports. Returns the fields still missing (none known-absent among them)."""
-        assembler, driver = self._assembler, self._seed_driver
-        wanted = self._wanted_seed()
-        if not wanted:
+        """Ask the driver now for the required fields still missing; returns those still missing afterwards."""
+        if self.seeder is None or self._assembler is None:
             return frozenset()
-        reported: dict[str, LastValue] = {}
-        failed = None
-        for device in self.device_topics():
-            try:
-                points = driver_last(self.agent, driver, device, timeout=self.SEED_TIMEOUT, data_source=True)
-            except Exception as e:
-                failed = e
-                continue
-            for topic, last in points.items():
-                point = topic.rsplit('/', 1)[-1]
-                if point in wanted and (point not in reported or not reported[point].read):
-                    reported[point] = last
-        if assembler is not self._assembler:
-            return frozenset()                                     # unsubscribed or re-subscribed meanwhile
-        read = {p: last for p, last in reported.items() if last.read}
-        now_mono, now_epoch = assembler.clock(), time.time()
-        assembler.seed({p: last.value for p, last in read.items()},
-                       {p: now_mono - max(0.0, now_epoch - last.updated) if last.updated is not None else now_mono
-                        for p, last in read.items()},
-                       persistent=[p for p, last in read.items() if last.data_source in NOT_READ_AGAIN])
-        if failed is None:
-            self._seed_absent |= wanted - set(reported)            # no device has them: stop asking
-        still = self._wanted_seed()
-        if failed is not None or still:
-            if failed is not None:
-                level = logging.DEBUG if self._seed_failed else logging.WARNING
-                _log.log(level, f'{self.local_topic}: last values from {driver} not available ({failed!r}); '
-                                f'asking again in {self._seed_retry:g} s.')
-            self._seed_failed = failed is not None
-            self._seed_not_before = time.monotonic() + self._seed_retry
-            self._seed_retry = min(self._seed_retry * 2, self.SEED_RETRY_MAX)
-        else:
-            self._seed_failed, self._seed_retry, self._seed_not_before = False, self.SEED_RETRY_MIN, 0.0
-        if self._seed_absent & wanted:
-            _log.info(f'{self.local_topic}: no device of the resource has {sorted(self._seed_absent & wanted)}.')
-        return still
+        return self.seeder.seed(self._assembler.missing())
 
 
 class ResourceWriter:
