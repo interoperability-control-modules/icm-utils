@@ -40,6 +40,15 @@ parse_context = contextvars.ContextVar('parse_context', default={})
 # means that). Bound at build time by whoever compiles the expression; ``'pass'`` is the historical behaviour.
 missing_reference = contextvars.ContextVar('missing_reference', default='pass')
 
+# Values of the device a chain's output goes to, read while the chain runs (``target()``): a mapping of format
+# name to that device's state in the format, set by the caller around ``execute`` (a bridge sets it from what the
+# target device last published). Unlike ``parse_context`` it is read at run time, so a cached chain sees new values.
+target_values = contextvars.ContextVar('target_values', default={})
+
+# The (format, path) pairs the expressions being compiled read with ``target()``: a set the compiler binds while it
+# parses, so the caller knows which target points to provide and can refuse a chain that writes one of them.
+target_references = contextvars.ContextVar('target_references', default=None)
+
 
 def _absent():
     """Conversion for "the referenced register is not there" under the current missing-reference policy."""
@@ -83,9 +92,12 @@ def reg_name(name):
 
 def _operand(arg):
     """Conversion for one argument of a function over several registers: numbers and ``literal()`` are values, bare or
-    quoted words and ``reg_name()`` are registers resolved against the enclosing element."""
+    quoted words and ``reg_name()`` are registers resolved against the enclosing element; a function such as
+    ``param('nominal_frequency')`` or ``target(...)`` is taken as it is."""
     if isinstance(arg, _Literal):
         return c.naive(arg.value), None
+    if not isinstance(arg, (bool, int, float, str, _RegName)) and hasattr(arg, 'gen_code_and_update_ctx'):
+        return arg, None
     if isinstance(arg, _RegName):
         return _register(arg.name), arg.name
     if isinstance(arg, bool) or not isinstance(arg, (int, float, str)):
@@ -601,6 +613,37 @@ def pairs(start: int, count: int, x: str = 'x', y: str = 'y'):
     return c.call_func(_pairs, c.this, start, count, x, y)
 
 
+def _pick(value, path):
+    found = _resolve_path(value, path) if isinstance(value, (dict, list, tuple)) else None
+    return MISSING if found is None else found
+
+
+def pick(path: str):
+    """
+        One field of the value, by quoted dotted path within it: ``transform(curve_of('AO.24', 'curves', 'AO',
+         'AO.244'), pick('246'))`` is the number of points of the curve AO24 names. MISSING when absent.
+    """
+    return c.call_func(_pick, c.this, str(path))
+
+
+def _curve_points(record, count_path, start, x, y):
+    if not isinstance(record, dict):
+        return MISSING
+    points = _pairs(record, start, 100, x, y)
+    count = _resolve_path(record, count_path)
+    return points if count is None else _take(points, count)
+
+
+def curve_points(count_path: str, start: int, x: str = 'x', y: str = 'y'):
+    """
+        The points of an IEEE 1815.2 curve record (as ``curve_of`` returns it): ``pairs(start, 100, x, y)`` cut to the
+         record's own number of points (``count_path`` in the record, e.g. ``'246'``). For a curve not in a repeated
+         group of its own, such as a ride-through curve under ``MustTrip``: ``transform(curve_of('AO.24', 'curves',
+         'AO', 'AO.244'), curve_points('246', 249, Tms, V))``.
+    """
+    return c.call_func(_curve_points, c.this, str(count_path), int(start), str(x), str(y))
+
+
 def _count(value):
     return len(value) if isinstance(value, (list, tuple, dict)) else MISSING
 
@@ -628,6 +671,187 @@ def param(name: str):
          resolved (``TransformParser(context=...)``); an unbound name yields MISSING and the field is dropped.
     """
     return c.naive(parse_context.get().get(name, MISSING))
+
+
+def _usable_reference(value) -> bool:
+    """A reference value worth using: present and not zero (a percentage of zero, or of nothing, means nothing)."""
+    if value is None or value is MISSING:
+        return False
+    try:
+        return float(value) != 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _target_value(fmt, path, fallback):
+    state = target_values.get().get(fmt)
+    if isinstance(state, dict):
+        for alternative in path.split('|'):
+            value = _resolve_path(state, alternative.strip())
+            if _usable_reference(value):
+                return value
+    return fallback
+
+
+def target(fmt: str, path: str, fallback_param: str | None = None):
+    """
+        A value of the device the chain writes to, read when the chain runs: ``target('sunspec', '702.VNom|702.VNomRtg',
+         'vnom')`` is the target's nominal voltage setting in the SunSpec format, as the device last reported it, or
+         its rating when the setting is unset; alternatives are separated by ``|`` and the first present, non-zero
+         one is used (the value is meant as a reference, of which zero means nothing). The caller
+         provides the values (``target_values``, set around ``execute``; a bridge takes them from the target's own
+         publications). When the target has not reported the point, the resource parameter ``fallback_param``
+         (``param``) stands in; with neither the result is MISSING and the field is dropped. Use it as the argument of
+         a function such as ``percent_of``; it is meant for ratings and settings the chain does not itself write.
+    """
+    refs = target_references.get()
+    if refs is not None:
+        for alternative in str(path).split('|'):
+            refs.add((str(fmt), alternative.strip()))
+    fallback = parse_context.get().get(fallback_param, MISSING) if fallback_param else MISSING
+    return c.call_func(_target_value, str(fmt), str(path), fallback)
+
+
+def _first_nonzero_of(values):
+    return next((v for v in values if _usable_reference(v)), MISSING)
+
+
+def first_nonzero_of(*args):
+    """
+        The first of several registers (or numbers) that is present and not zero: ``first_nonzero_of('/702.VNom',
+         '/702.VNomRtg', 240)`` is a SunSpec device's nominal voltage setting, its rating when the setting is unset,
+         else 240. MISSING when none qualifies. Meant as the reference of ``percent_of`` or ``from_percent_of``.
+    """
+    return _over(_first_nonzero_of, args)
+
+
+def _denominator(arg):
+    """The conversion for a reference argument: a number, a quoted register path (``'/702.VNom'``, resolved as
+    ``scoped_path``) or a conversion such as ``target(...)``."""
+    if isinstance(arg, bool):
+        raise TypeError('a reference is a number, a register path or a function such as target(), not a boolean')
+    if isinstance(arg, (int, float)):
+        return c.naive(arg)
+    if isinstance(arg, str):
+        return _register(arg)
+    return arg
+
+
+def _percent_of(value, reference, offset):
+    if value is None or value is MISSING or reference is None or reference is MISSING:
+        return MISSING
+    try:
+        reference = float(reference) + (0.0 if offset in (None, MISSING) else float(offset))
+        return MISSING if reference == 0 else float(value) / reference * 100.0
+    except (TypeError, ValueError):
+        return MISSING
+
+
+def _from_percent_of(value, reference, offset):
+    if value is None or value is MISSING or reference is None or reference is MISSING:
+        return MISSING
+    try:
+        return float(value) * (float(reference) + (0.0 if offset in (None, MISSING) else float(offset))) / 100.0
+    except (TypeError, ValueError):
+        return MISSING
+
+
+def _plus(value, reference, sign):
+    if value is None or value is MISSING or reference is None or reference is MISSING:
+        return MISSING
+    try:
+        return float(value) + sign * float(reference)
+    except (TypeError, ValueError):
+        return MISSING
+
+
+def plus(reference):
+    """
+        The value plus ``reference`` (a number, a quoted register path or a function such as ``param(...)``); MISSING
+         when the reference is absent, never the value unchanged. An offset from nominal into a frequency:
+         ``transform[AO, 62](plus('/AO.2'))``. The inverse subtracts.
+    """
+    ref = _denominator(reference)
+    conv = c.call_func(_plus, c.this, ref, 1)
+    conv.inverse = c.call_func(_plus, c.this, ref, -1)
+    return conv
+
+
+def minus(reference):
+    """
+        The value minus ``reference``; MISSING when the reference is absent. A frequency into an offset from nominal:
+         ``transform[DHFW, HzStr](minus(first_nonzero_of('/DECP.HzNom', param('nominal_frequency'))))``. The inverse
+         adds.
+    """
+    ref = _denominator(reference)
+    conv = c.call_func(_plus, c.this, ref, -1)
+    conv.inverse = c.call_func(_plus, c.this, ref, 1)
+    return conv
+
+
+def percent_of(reference, offset=None):
+    """
+        The value as a percentage of ``reference`` (plus ``offset``): ``percent_of('/702.VNom')`` or
+         ``percent_of(target('sunspec', '702.VNom', 'vnom'))``. The reference is a number, a quoted register path or
+         a function; when it is absent or zero the result is MISSING (never the unconverted value). The inverse,
+         ``from_percent_of``, multiplies back.
+    """
+    ref, off = _denominator(reference), (None if offset is None else _denominator(offset))
+    conv = c.call_func(_percent_of, c.this, ref, c.naive(None) if off is None else off)
+    conv.inverse = c.call_func(_from_percent_of, c.this, ref, c.naive(None) if off is None else off)
+    return conv
+
+
+def from_percent_of(reference, offset=None):
+    """
+        A percentage of ``reference`` (plus ``offset``) back as a value: ``from_percent_of('/702.VNom')`` turns a
+         SunSpec VRef of 100 % into the nominal voltage in volts. MISSING when the reference is absent. The inverse
+         is ``percent_of``.
+    """
+    ref, off = _denominator(reference), (None if offset is None else _denominator(offset))
+    conv = c.call_func(_from_percent_of, c.this, ref, c.naive(None) if off is None else off)
+    conv.inverse = c.call_func(_percent_of, c.this, ref, c.naive(None) if off is None else off)
+    return conv
+
+
+def _curve_x_percent_of(record, units_path, start, reference, offset, volts_code, percent_code):
+    if not isinstance(record, dict):
+        return MISSING
+    units = _resolve_path(record, str(units_path))
+    try:
+        units = None if units in (None, MISSING) else int(round(float(units)))
+    except (TypeError, ValueError):
+        units = None
+    if units == percent_code:
+        return record
+    if units != volts_code:
+        return MISSING
+    if reference in (None, MISSING):
+        return MISSING
+    out = dict(record)
+    for i in range(100):
+        key = str(start + 2 * i)
+        if key in record:
+            converted = _percent_of(record[key], reference, offset)
+            if converted is MISSING:
+                return MISSING
+            out[key] = converted
+    return out
+
+
+def curve_x_percent_of(units_path: str, start: int, reference, offset=None, volts_code: int = 29, percent_code: int = 129):
+    """
+        An IEEE 1815.2 curve record (keyed by point index, as ``curve_of`` returns it) with its X values as a
+         percentage: when the X units point (``units_path`` in the record, e.g. ``'247'``) says volts (<29>) the X
+         values (``start``, ``start + 2``, ...) are divided by ``reference`` (plus ``offset``) and multiplied by 100;
+         when it says percent (<129>) the record passes unchanged. Any other or missing unit gives MISSING, so a curve
+         whose X meaning is unknown is not passed on as if it were a percentage. For a Volt-Var curve to SunSpec 705:
+         ``curve_x_percent_of('247', 249, '/AO.0', '/AO.1')`` (the outstation's nominal voltage is VRef AO0 plus the
+         offset AO1, IEEE 1815.2 equation 4).
+    """
+    ref, off = _denominator(reference), (None if offset is None else _denominator(offset))
+    return c.call_func(_curve_x_percent_of, c.this, str(units_path), int(start), ref, c.naive(None) if off is None else off,
+                       int(volts_code), int(percent_code))
 
 
 def uuid4():
@@ -782,6 +1006,24 @@ def negate():
     """Change the sign; its own inverse."""
     conv = c.this * -1
     conv.inverse = c.this * -1
+    return conv
+
+
+def _reciprocal(value):
+    try:
+        return MISSING if value is None or value is MISSING or float(value) == 0 else 1.0 / float(value)
+    except (TypeError, ValueError):
+        return MISSING
+
+
+def reciprocal():
+    """
+        One over the value; its own inverse. Zero gives no value rather than an error, e.g. an IEEE 1815.2
+         Frequency-Watt gradient (percent watts per percent hertz) into a SunSpec 711 droop (per-unit frequency per
+         per-unit power): ``transform[AO, 64](absolute(), reciprocal())``.
+    """
+    conv = c.call_func(_reciprocal, c.this)
+    conv.inverse = c.call_func(_reciprocal, c.this)
     return conv
 
 

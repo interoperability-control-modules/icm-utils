@@ -166,7 +166,11 @@ _BUILTIN_METADATA: dict[str, tuple[float | None, type | None, tuple[str, ...]]] 
     # lists and structure
     'take': (0.9, None, ()), 'mean': (0.5, float, ()), 'count': (0.3, int, ()), 'when': (0.7, None, ()),
     'when_equal': (0.7, None, ()), 'device_values': (1.0, None, ()), 'pairs': (1.0, list, ()), 'unpairs': (1.0, dict, ()),
-    'curve_of': (1.0, dict, ()),
+    'curve_of': (1.0, dict, ()), 'curve_x_percent_of': (1.0, dict, ()),
+    # references to other values: the target device, percentages, code tables
+    'target': (1.0, None, ()), 'percent_of': (1.0, float, ()), 'from_percent_of': (1.0, float, ()),
+    'pick': (1.0, None, ()), 'curve_points': (1.0, list, ()), 'first_nonzero_of': (1.0, None, ()),
+    'reciprocal': (1.0, float, ()), 'plus': (1.0, float, ()), 'minus': (1.0, float, ()),
     'series': (1.0, list, ()), 'unseries': (1.0, dict, ()), 'as_list': (1.0, list, ()), 'immediate': (1.0, None, ()),
     'scale_fields': (1.0, None, ()), 'prefix_keys': (1.0, None, ()), 'approx': (None, None, ()),
 }

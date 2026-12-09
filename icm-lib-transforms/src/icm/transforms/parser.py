@@ -461,6 +461,8 @@ class TransformParser:
         self.function_call = self.setup_function_call()
         # Per-resource values for param(); bound while each expression is parsed (see _parse_expression).
         self.context = dict(context or {})
+        # The (format, path) pairs the compiled expressions read from the target device with target().
+        self.target_references: set[tuple[str, str]] = set()
 
     @staticmethod
     def setup_function_call():
@@ -528,9 +530,11 @@ class TransformParser:
         self.function_call.set_parse_action(self._make_parse_action(keys, where, depth))
         token = functions.scope_label.set(_level_label(depth))
         context_token = functions.parse_context.set(self.context)
+        targets_token = functions.target_references.set(self.target_references)
         try:
             result = self.function_call.parse_string(text, parse_all=True)[0]
         finally:
+            functions.target_references.reset(targets_token)
             functions.parse_context.reset(context_token)
             functions.scope_label.reset(token)
         if result is not None and not isinstance(result, _Expr):
