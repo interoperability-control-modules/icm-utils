@@ -151,8 +151,13 @@ def scale_decimal_int_signed(multiplier):
         Scale float value that is stored as a decimal number, not using standard signing rollover,
          as the PM800 Power Factor Registers.
     """
-    conv = c.if_(c.this < 0, multiplier * (0 - (c.this +32768)), multiplier * c.this)
-    conv.inverse = c.if_(c.this < 0, (0 - (c.this / float(multiplier))) - 0xFFFF, (c.this / float(multiplier)))
+    multiplier = _numeric(multiplier)
+    # A negative register holds -(magnitude) - 32768: the magnitude is -(raw + 32768), then scaled. Conversions define
+    # the arithmetic operators but not their reflected forms, so the conversion goes on the left.
+    conv = c.if_(c.this < 0, (c.naive(0) - (c.this + 32768)) * multiplier, c.this * multiplier)
+    # The inverse undoes exactly that: -(value / multiplier) - 32768 for a negative value. modbus_tk's inverse used
+    # 0xFFFF here and never round-tripped (it also referred to an undefined name, so it never ran).
+    conv.inverse = c.if_(c.this < 0, (c.naive(0) - (c.this / float(multiplier))) - 32768, c.this / float(multiplier))
     return conv
 
 def _numeric(arg):
@@ -349,6 +354,45 @@ def _over(reducer, args):
     return conv
 
 
+def _value_of(values):
+    present = _present(values)
+    return present[0] if present else MISSING
+
+
+def value_of(register):
+    """The value of one other register, as the start of a derived point's chain: ``transform(value_of(Status), bit(3))``
+    publishes bit 3 of ``Status`` as a point of its own, without a second register at the same address. MISSING while
+    the register has no value. Defines a derived point: the point's own value is not used."""
+    if isinstance(register, (int, float, bool)) or isinstance(register, _Literal):
+        raise ValueError('value_of() takes the name of a register, not a literal value.')
+    return _over(_value_of, (register,))
+
+
+def _set_bit(flag, word, index):
+    if word is None or word is MISSING:
+        return MISSING
+    mask = 1 << int(index)
+    return (int(word) | mask) if _flag(flag) else (int(word) & ~mask)
+
+
+def writable_bit(register: str, index: int, read: bool = False):
+    """One bit of another register as a point of its own that can also be written: reads take bit ``index`` of
+    ``register``; a write produces the register's word with that bit set or cleared, which the driver writes to the
+    register (``writable_bit(Status, 3)``). The word is the register's last value, or a fresh read when ``read`` is
+    true. Defines a derived point whose writes go to ``register``."""
+    index = int(index)
+    if not 0 <= index <= 15:
+        raise ValueError(f'writable_bit index must be 0 to 15, not {index}.')
+    reg = _register(register)
+    conv = c.call_func(lambda word: MISSING if word is None else bool((int(word) >> index) & 1), reg)
+    conv.inverse = c.call_func(_set_bit, c.this, reg, index)
+    conv.references = frozenset({_reference_name(register)})
+    conv.defines_value = True
+    conv.write_target = _reference_name(register)
+    conv.read_before_write = _flag(read)
+    return conv
+
+
 def sum_of(*args):
     """The sum of the named registers (and any literal numbers): ``sum_of(phase_a, phase_b, phase_c)``. Registers
     without a value are left out; MISSING when none has one. Defines a derived point: the point's own value is not used."""
@@ -389,6 +433,45 @@ def any_of(*args):
 def no_op():
     """Copy the value unchanged (modbus_tk ``no_op``); its own inverse."""
     conv = c.this.pipe(c.this)
+    conv.inverse = c.this.pipe(c.this)
+    return conv
+
+
+def _sentinel(arg):
+    """A sentinel as written in a registry: a number, a hexadecimal such as ``0x8000``, or any other text as is."""
+    if isinstance(arg, (int, float)) and not isinstance(arg, bool):
+        return arg
+    text = str(arg).strip()
+    try:
+        return int(text, 0)
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return text
+
+
+def invalid(*values):
+    """
+        No value when the raw value is one of ``values``: a device's "not implemented" or error sentinel, such as
+         SunSpec's ``invalid(-32768)`` for an int16 and ``invalid(65535)`` for a uint16 (``0x8000`` and ``0xFFFF`` are
+         accepted spellings). Any other value passes through, and so does a write: the inverse is the identity. First in
+         a chain, it keeps a sentinel from being scaled into a number: ``transform(invalid(-32768), sunssf(W_SF))``.
+    """
+    if not values:
+        raise ValueError('invalid() needs at least one sentinel value.')
+    sentinels = tuple(_sentinel(v) for v in values)
+    conv = c.call_func(lambda v: MISSING if v is None or v in sentinels else v, c.this)
+    conv.inverse = c.this.pipe(c.this)
+    return conv
+
+
+def finite():
+    """
+        No value when the raw value is NaN or infinite (SunSpec's float32 "not implemented" is NaN); other values pass
+         through, and so does a write.
+    """
+    conv = c.call_func(lambda v: MISSING if v is None or (isinstance(v, float) and not math.isfinite(v)) else v, c.this)
     conv.inverse = c.this.pipe(c.this)
     return conv
 
@@ -887,6 +970,35 @@ def when(path: str, expected):
          element enclosing the expression) equals ``expected``; otherwise the field is treated as missing.
     """
     return c.call_func(_when, c.this, scoped_path(path), expected)
+
+
+def _curve_of(value, ref, area, buffer, selector):
+    if ref is None or not isinstance(value, dict):
+        return MISSING
+    try:
+        slot = str(int(round(float(ref))))
+    except (TypeError, ValueError):
+        return MISSING
+    if slot == '0':
+        return MISSING
+    stored = value.get(area)
+    if isinstance(stored, dict) and slot in stored:
+        return stored[slot]
+    if selector is not None and str(_resolve_path(value, selector)) in (slot, f'{slot}.0') and isinstance(value.get(buffer), dict):
+        return value[buffer]
+    return MISSING
+
+
+def curve_of(ref_path: str, area: str = 'curves', buffer: str | None = None, selector_path: str | None = None):
+    """
+        The stored curve (or schedule) a function references: ``ref_path`` is the quoted dotted path of the function's
+         curve-index point, resolved against the enclosing element; the result is ``<area>.<index>`` of that element,
+         a dict keyed by the buffer's point indexes, as a served IEEE 1815.2 outstation publishes its stored curves
+         (``curves.3.249``). When the element carries no such area but names ``buffer`` and ``selector_path`` (a device
+         publishing only the edit buffer, ``'AO'`` and ``'AO.244'``), the buffer table stands in while the selector
+         equals the reference. An index of 0 means no curve. E.g. ``transform(curve_of('AO.217', 'curves', 'AO', 'AO.244'), as_list())``.
+    """
+    return c.call_func(_curve_of, c.this, scoped_path(ref_path), area, buffer, selector_path)
 
 
 def when_equal(path_a: str, path_b: str):

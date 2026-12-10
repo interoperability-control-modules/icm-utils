@@ -20,6 +20,33 @@ resource = ResourceData.lookup(agent, 'site/inverter/ess')     # resolved throug
 resource.subscribe(lambda peer, sender, bus, topic, headers, message: ...)
 ```
 
+A resource may also come from the agent's own configuration, with no service involved (`icm.resources.definitions`):
+a `LocalCanonical` names where a device publishes and in which format, a `LocalAlias` adds the chain (the same stage
+list the service's mapping files hold) and the codec. `ResourceData.from_definition(agent, topic, definition)` builds the
+same object `lookup` does; `origin` says which constructor made it, and `reload()` re-resolves or re-reads and recompiles,
+moving an active subscription when the publication topics change.
+
+`subscribe` takes an optional `DeliveryPolicy` saying when a message is wanted out of several arrivals: `each` (every
+arrival, the default), `complete` (once every field the chain reads has arrived, or after `max_wait`), `merge` (every
+arrival merged over the last known values, `stale_after` dropping old ones), `interval` (every N seconds from the last
+known values) or `trigger` (when a named field changes). The `Assembler` behind it is pure and clock-driven, and each
+delivery's headers carry what was fresh, merged or missing (`icm-assembly`) and the definition's origin (`icm-origin`).
+
+The fields a chain reads include the registers its expressions refer to, such as the scale factor in
+`scale_reg_pow_10('/Hz_SF')`. These are context fields: they are merged and seeded like the rest, but `complete` does
+not wait for them.
+
+With a policy, the assembler is first seeded from the platform driver's `last`, for every device the resource is
+published from (`subscribe(..., driver='platform.driver')`; `driver=None` turns this off). That recovers values
+published before the subscription existed. A field whose Data Source is `poll_once`, `static` or `never_poll` is not
+read again by the driver, so its seeded value never goes stale and counts as present for `complete`. A required field
+still missing afterwards is asked for again when an arrival or the clock finds it missing. The retry backs off from 1 s
+to 60 s, and fields no device of the resource has are not asked for again.
+
+The seeding itself is `DriverSeeder`, usable by any agent that runs its own `Assembler` (the resource bridge does). It
+asks the driver for given fields, or for every point of the devices, and with `grow_required` adds every point it seeds
+to the assembler's required set.
+
 ## Extras
 
 - `openfmb`: the protobuf runtime, for encoding and decoding OpenFMB profiles.
