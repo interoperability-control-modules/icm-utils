@@ -54,6 +54,20 @@ timer at the assembler's next deadline, set again after every arrival and emit, 
 given, and `widen()` adds fields an agent learns it needs only after choosing a chain. The timer is gevent's
 `spawn_later` by default; `later=` takes another with the same shape.
 
+## OpenFMB descriptors and editions
+
+`icm/resources/openfmb/generate_descriptors.py` reads the serialised file descriptors out of the OpenFMB
+`psm-protobuf-python` bindings (a clone named by `OPENFMB_PSM_PROTOBUF_PYTHON`, with its tags fetched) at each release
+tag (`v1.0.0` to `v2.2.0`) and stores one `FileDescriptorSet` per edition in `icm/resources/openfmb/descriptors/`. At
+runtime `icm.resources.openfmb.descriptors` loads each into a private descriptor pool, because protobuf's shared
+default pool refuses a second edition of the same `.proto` file.
+
+`icm.resources.codecs.openfmb` turns a transform's output dict into protobuf bytes and back (`encode`, `decode`), keyed
+by the message name a format declares as `proto` and by the edition the alias declares (unset means the newest).
+Nothing on the wire names the edition, so the alias has to: a 2.1 participant's messages decode through the 2.1 pool
+and a 2.2 participant's through the 2.2 pool, and both reach the same transforms, since shared messages keep their
+field names across editions.
+
 ## Extras
 
 - `openfmb`: the protobuf runtime, for encoding and decoding OpenFMB profiles.
